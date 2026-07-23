@@ -1,0 +1,96 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Bahnschrift", "Segoe UI Variable Display", "DIN Alternate", "Franklin Gothic Medium", "Segoe UI", sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace;
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  @apply bg-void text-slate-200 antialiased;
+  background-image:
+    radial-gradient(1200px 600px at 85% -10%, rgba(139, 124, 246, 0.08), transparent 60%),
+    radial-gradient(900px 500px at -10% 110%, rgba(182, 243, 76, 0.05), transparent 60%);
+  background-attachment: fixed;
+}
+
+::selection {
+  background: rgba(182, 243, 76, 0.25);
+  color: #f4ffdf;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #232c40 transparent;
+}
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: #232c40;
+  border-radius: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@layer components {
+  .glass {
+    @apply border border-edge bg-panel/70 backdrop-blur-md;
+  }
+  .glass-hover {
+    @apply transition-all duration-300 hover:border-line hover:bg-panel hover:shadow-card;
+  }
+  .grid-bg {
+    background-image:
+      linear-gradient(rgba(35, 44, 64, 0.35) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(35, 44, 64, 0.35) 1px, transparent 1px);
+    background-size: 44px 44px;
+    mask-image: radial-gradient(ellipse 90% 70% at 50% 0%, black 30%, transparent 75%);
+  }
+  .text-gradient {
+    @apply bg-clip-text text-transparent;
+    background-image: linear-gradient(100deg, #eaffd0 0%, #b6f34c 45%, #4ce3f3 100%);
+  }
+  .neon-ring {
+    box-shadow: 0 0 0 1px rgba(182, 243, 76, 0.35), 0 0 18px rgba(182, 243, 76, 0.12);
+  }
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-md border border-edge bg-abyss/80 px-2 py-0.5 text-[11px] font-medium text-mute;
+  }
+  .skeleton {
+    @apply relative overflow-hidden rounded-md bg-edge/50;
+  }
+  .skeleton::after {
+    content: "";
+    @apply absolute inset-0 animate-shimmer;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.05), transparent);
+    background-size: 400px 100%;
+  }
+  .font-display {
+    font-family: var(--font-display);
+    letter-spacing: 0.01em;
+  }
+}
+
+/* framer-motion drag hint cursor */
+.kanban-card {
+  cursor: grab;
+}
+.kanban-card:active {
+  cursor: grabbing;
+}
+
+/* whatsapp phone wallpaper */
+.wa-wallpaper {
+  background-color: #0b141a;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
