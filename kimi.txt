@@ -1,0 +1,506 @@
+OmniHack Protocol — Technical Requirements Document & Product Blueprint
+Version: 1.0 · Status: Architecture Baseline · Owner: Office of the Principal Architect
+SECTION 1: SYSTEM ARCHITECTURE & DATA FLOW
+1.1 Design Tenets
+API-first, scrape-second. Every source is checked for an official API/RSS/partnership feed before any HTML scraping is attempted. This is cheaper, legally safer, and more stable.
+Raw-first ingestion. Every fetched artifact (HTML snapshot, API payload, screenshot) is persisted immutably to object storage before parsing. Parsers are re-runnable; fetches are not.
+Canonical entity model. A hackathon exists once in the system of record; platform listings are children linked to it. Everything downstream (search, alerts, WhatsApp) reads only canonical entities.
+Event-driven core. All state transitions (new drop, deadline change, merge event) flow through Kafka topics so any feature can subscribe without coupling.
+1.2 System Diagram
+┌────────────────────────────────────────────────────────────────────────────┐
+│ SOURCE LAYER                                                                │
+│ Devpost · Devfolio · Unstop · MLH · HackerEarth · DoraHacks · Taikai ·      │
+│ Kaggle · GitHub Topics · X · Reddit · Discord · Telegram · Blogs · RSS      │
+└───────┬──────────────────────┬──────────────────────┬──────────────────────┘
+        ▼                      ▼                      ▼
+┌────────────────┐   ┌──────────────────┐   ┌───────────────────────────────┐
+│ API/RSS         │   │ HTML Fetch Tier  │   │ BROWSER FARM (Playwright)     │
+│ Connectors      │   │ (HTTP, trafilatura)│  │ JS-rendered pages only.       │
+│ (preferred)     │   │ Cheap, first try │   │ Proxy mesh + session manager  │
+└───────┬────────┘   └────────┬─────────┘   └──────────────┬────────────────┘
+        └─────────────────────┴────────────────────────────┘
+                              ▼
+              ┌───────────────────────────────────┐
+              │ INGESTION GATEWAY                 │
+              │ Kafka topic: raw.source.events    │
+              │ Payloads + HTML snapshots → S3    │
+              │ Scheduler: Temporal workflows     │
+              └─────────────────┬─────────────────┘
+                                ▼
+              ┌───────────────────────────────────┐
+              │ NORMALIZATION PIPELINE (Celery)   │
+              │ 1. Boilerplate extraction         │
+              │ 2. NLP/LLM structured extraction  │
+              │    (dates, prizes, rules, tags)   │
+              │ 3. Field confidence scoring       │
+              │ 4. Currency → USD, tz → UTC       │
+              └─────────────────┬─────────────────┘
+                                ▼
+              ┌───────────────────────────────────┐
+              │ VECTOR DEDUPLICATION ENGINE       │
+              │ Embedding → ANN candidates →      │
+              │ pairwise scoring → merge/split →  │
+              │ canonical hackathon + listings[]  │
+              └─────────────────┬─────────────────┘
+                                ▼
+     ┌──────────────────────────────────────────────────────────┐
+     │ CORE DATA PLANE                                           │
+     │ PostgreSQL 16 + pgvector (system of record + vectors)     │
+     │ OpenSearch (full-text/faceted search) · Redis (cache,     │
+     │ rate limits, sessions) · S3/MinIO (snapshots, media)      │
+     └──────────────────────────┬───────────────────────────────┘
+                                ▼
+              ┌───────────────────────────────────┐
+              │ API LAYER                         │
+              │ FastAPI (REST) + GraphQL gateway  │
+              │ AuthN/Z: OIDC, API keys, RBAC     │
+              │ Internal service mesh (gRPC)      │
+              └───────┬───────────────┬───────────┘
+                      ▼               ▼
+        ┌────────────────────┐  ┌────────────────────────────┐
+        │ CLIENTS             │  │ NOTIFICATION GATEWAY       │
+        │ Next.js 14 web (SSR)│  │ WhatsApp Cloud API svc     │
+        │ React Native/Expo   │  │ Push (FCM/APNs) · Email    │
+        │ mobile app          │  │ Alert orchestrator +       │
+        └────────────────────┘  │ quiet-hours/digest logic   │
+                                └────────────────────────────┘
+1.3 Tech Stack Recommendations
+Layer	Primary Choice	Rationale / Alternative
+Scraping — static	httpx + trafilatura	10x cheaper than browsers; used unless JS rendering detected
+Scraping — dynamic	Playwright (Chromium) browser farm on K8s	Stealth hardening, per-context isolation, snapshot capture
+Scrape orchestration	Temporal (workflows) + Celery workers	Durable retries, per-source DAGs, backpressure; Celery for NLP batch jobs
+Stream/backbone	Kafka (Redpanda for lower ops cost)	Raw events, canonical events, notification outbox
+Backend API	FastAPI (Python 3.12)	Same language as ML/NLP stack; Go read-gateway optional at >50k RPS
+System of record	PostgreSQL 16 + pgvector	One DB for relational + vectors until ~50M embeddings; then Qdrant
+Search	OpenSearch	Faceted filters (prize range, tags, dates), typo tolerance, multilingual
+Cache/queues	Redis 7	Hot feed cache, per-domain rate-limit buckets, WhatsApp session state
+Object storage	S3 / MinIO	Raw HTML, screenshots, generated decks/videos
+Embeddings	text-embedding-3-large (or bge-m3 self-hosted for multilingual)	Multilingual matters — sources are global
+LLM extraction	Structured-output LLM calls with JSON-schema validation + self-repair loop	Fallback chain: heuristics → small model → frontier model
+Web	Next.js 14 (App Router, RSC)	SEO for public hackathon pages = organic growth engine
+Mobile	React Native + Expo	Shared TS types with web via monorepo (Turborepo)
+WhatsApp	Meta WhatsApp Business Cloud API	Direct Meta hosting, no BSP markup
+Infra	Kubernetes + Terraform, GitHub Actions CI, ArgoCD	—
+Observability	OpenTelemetry → Prometheus/Grafana/Loki, Sentry	Per-source scrape success-rate dashboards are mission-critical
+Scale targets (NFR)	100k+ active hackathons indexed, <5 min source-to-feed latency for priority sources, 99.9% API availability, dedup precision ≥ 98%	—
+SECTION 2: THE COMPLETE 14-FEATURE MASTER SPECIFICATION
+FEAT-01: Autonomous Web-Scale Crawler & Ingestion Engine
+Problem Solved: Hackathons are fragmented across 15+ platforms, languages, and informal channels (Discord/Telegram). No human can track them all; existing aggregators cover only 2–3 platforms.
+Value Prop: Total coverage, near-real-time. If a hackathon is announced anywhere public, it is in OmniHack within minutes.
+System Logic & Workflow:
+Source Registry (DB table) defines every source: type (api | rss | html | social), priority tier, fetch cadence (1 min–24 h), parser version, reliability score.
+Temporal scheduler enqueues fetch jobs per source cadence; priority sources (Devpost, Devfolio, MLH) poll every 5–15 min.
+Fetch escalation ladder: HTTP static fetch → trafilatura extraction → if JS-required detected (empty DOM markers) → Playwright browser job → screenshot + HTML snapshot to S3.
+Social/community ingestion: X API v2 filtered streams (hackathon, bounties, CJK/PT/ES keyword sets), Reddit PRAW on r/hackathons + 40 niche subs, Discord/Telegram via opt-in OmniHack listener bots (server owners add the bot = compliant, no token scraping), GitHub Topics search API (topic:hackathon), iCal/RSS walkers for university pages.
+Every raw payload → Kafka raw.source.events with source_id, fetch_ts, content_hash (skip unchanged content), S3 pointer.
+Parser workers produce NormalizedListing objects; failures route to a quarantine queue with parser-regression alerts.
+Data Payload — NormalizedListing:
+{
+  "source_id": "devpost",
+  "source_url": "https://devpost.com/hackathons/agentic-2026",
+  "raw_s3_key": "raw/devpost/2026-07-24/abc123.html.gz",
+  "content_hash": "sha256:9f2c...",
+  "title": "Agentic AI Global Hackathon",
+  "description_text": "...",
+  "extracted": {
+    "starts_at": "2026-08-01T00:00:00Z",
+    "ends_at": "2026-08-03T23:59:00Z",
+    "submission_deadline": "2026-08-03T23:59:00Z",
+    "timezone_source": "America/Los_Angeles",
+    "prize_pool_usd": 250000,
+    "prizes_detail": [{"place": "1st", "amount_usd": 50000}],
+    "mode": "online",
+    "regions_allowed": ["GLOBAL"],
+    "team_size_min": 1, "team_size_max": 5,
+    "tags": ["ai-agents", "llm", "web3"],
+    "sponsors": ["Anthropic", "Coinbase"],
+    "organizer": "Devpost",
+    "eligibility": "students+professionals",
+    "apply_url": "https://...",
+    "field_confidence": {"prize_pool_usd": 0.98, "tags": 0.91}
+  }
+}
+FEAT-02: Master Command Dashboard & Mobile Interface
+Problem Solved: Discovery requires checking a dozen sites; filtering by "Rust, >$10k, teams of 3, ends before my semester starts" is impossible anywhere.
+Value Prop: One feed, one query language, one personal pipeline — web + native mobile.
+System Logic & Workflow:
+Universal Feed: server-driven from OpenSearch; cursor pagination; Redis-cached hot queries; personalized re-ranking via FEAT-05 Edge Score.
+Deep filter DSL: tech stack, prize pool (USD-normalized range), deadline window, region eligibility (matched against user profile country), team size, difficulty (inferred from historical participant seniority), sponsor, mode (online/hybrid), language.
+Personal Pipeline (Kanban): discovered → interested → applied → team-formed → building → submitted → judged. State transitions emit events consumed by alert engine.
+1-Click Apply: deep link + pre-filled referral where platform APIs allow; otherwise tracked outbound click with automatic pipeline state move to applied upon return signal.
+Mobile parity: Expo app with offline bookmarks, push mirroring of WhatsApp alerts, home-screen deadline widget.
+Key API:
+GET /v1/hackathons?tags=rust,solana&prize_usd_gte=10000&deadline_before=2026-09-01&region=IN&team_size_gte=3&sort=edge_score → cursor-paginated canonical cards.
+POST /v1/me/pipeline {hackathon_id, state} · POST /v1/me/bookmarks · GET /v1/me/feed/personalized
+FEAT-03: Conversational & Transactional WhatsApp Integration
+Problem Solved: In LATAM/APAC/Africa, WhatsApp is the internet; email alerts are ignored; app installs are friction.
+Value Prop: Full product surface in chat: alerts, search, tracking, countdowns, team match — zero install.
+System Logic & Workflow: Detailed in Section 4. Inbound webhook → command router (grammar parser with LLM intent fallback) → same internal APIs as web app. Outbound → template/session composer with per-user quiet hours, locale, and digest batching. Deadline countdown jobs (48h/12h/1h) are scheduled Temporal timers per tracked hackathon.
+Key payloads: See Section 4 (template JSON, command schema).
+FEAT-04: AI Team Matchmaker & Skill-Gap Engine
+Problem Solved: Solo hackers can't find complementary teammates; team formation happens in chaotic Discord DMs; mismatched teams collapse mid-event.
+Value Prop: Complementary (not just similar) matching with a measurable team-completeness score.
+System Logic & Workflow:
+Skill Graph construction: user self-declares skills + optional GitHub import (language/topics extraction) + historical submission artifacts (FEAT-09). Each user gets a skill embedding + proficiency vector.
+Team Need Vector: for a target hackathon, the required-skill profile is derived from tracks/sponsor challenges (e.g., solidity + react + pitch).
+Matching: score = α·complementarity (cosine between candidate skills and team's gap vector) + β·timezone overlap + γ·language match + δ·availability commitment + ε·historical reliability (completed/past hackathons). Hard filters: region eligibility, team-size slots.
+Match delivery: in-app + WhatsApp interactive card with Accept/Decline quick replies; mutual accept → group chat bridge (in-app) + pipeline auto-state team-formed.
+Skill-gap report: "Your team lacks: smart-contract security expertise. 14 matched candidates."
+API Payload — match response:
+{
+  "match_id": "mtch_01J...",
+  "candidate": {"user_id": "u_782", "display": "Ana P.", "skills": [{"name": "rust", "level": 4}, {"name": "substrate", "level": 3}]},
+  "score": 0.87,
+  "score_breakdown": {"complementarity": 0.92, "tz_overlap_hrs": 5, "language": 1.0, "reliability": 0.8},
+  "fills_gaps": ["rust", "wasm"],
+  "explanation": "Covers 2/3 of your team's gap vector for the Polkadot track."
+}
+FEAT-05: Edge Score — Win Probability & Expected-Value Engine
+Problem Solved: Hackers burn weekends on oversubscribed events with terrible odds; nobody can answer "where is my time worth most?"
+Value Prop: Personalized, quantified ranking: win probability, expected $ EV, and competition density per hackathon per user.
+System Logic & Workflow:
+Training corpus: historical hackathons with participant counts, submission counts, prize pools, winner profiles (scraped from Devpost project galleries, winner announcements).
+Features: prize pool, team count (live, scraped), days remaining, mode, sponsor prestige index, user's skill overlap with track, user's past win rate, team completeness (FEAT-04).
+Model: gradient-boosted classifier (XGBoost) → calibrated win probability (isotonic); EV = Σ(track prize × P(win track)); competition density = submissions/day trend.
+Nightly batch scoring + on-demand rescoring when user bookmarks or a Pulse diff (FEAT-13) changes prize/deadline fields.
+Exposed as edge_score sort/filter everywhere (feed, WhatsApp SEARCH).
+API: GET /v1/hackathons/{id}/edge?user_id=... → {"p_win": 0.061, "ev_usd": 430, "competition_density": "medium", "top_factors": ["low applicant count", "skill match: rust"]}
+FEAT-06: Idea & MVP Architecture Generator (Sponsor-Criteria-Aligned)
+Problem Solved: Teams lose the first 6 hours ideating, then build something misaligned with the prize tracks they're entering.
+Value Prop: Prize-criteria-first ideation: ideas ranked by alignment with specific sponsor bounties, plus a buildable architecture in minutes.
+System Logic & Workflow:
+RAG corpus: current hackathon's challenge statements, sponsor docs/API references, and past winning projects of the same organizer/sponsor (what actually wins).
+Generation produces 3–5 idea candidates; each scored against parsed judging criteria (weights extracted by the NLP pipeline) and FEAT-05 competition density per track.
+Selected idea → MVP blueprint: system architecture (component diagram), recommended stack matched to team skills (FEAT-04), 24/48-hour task breakdown per team size, and a repo scaffold (monorepo template + CI) pushed to the team's GitHub.
+Integrity guardrail: originality check against past submissions; output labeled AI-assisted; per-hackathon rules on AI tooling respected (parsed from rules).
+API: POST /v1/copilot/ideas {hackathon_id, team_id, constraints} → ideas with criteria_alignment scores; POST /v1/copilot/blueprint {idea_id} → architecture + task DAG + repo URL.
+FEAT-07: Submission Readiness Copilot
+Problem Solved: Strong projects get disqualified over missing demo videos, wrong formats, or unchecked rules buried in page 4 of the guidelines.
+Value Prop: Zero-avoidable-DQ guarantee: machine-checked readiness + generated pitch assets.
+System Logic & Workflow:
+Rules → Checklist compiler: NLP pipeline converts each hackathon's rules into a machine-checkable checklist (max video length, required fields, repo visibility, license file, tag requirements).
+Readiness Score (0–100): automated checkers — repo exists & is public, README sections present, video duration via probe, form fields validated against platform APIs where available. Score + blockers shown as live badge.
+Pitch deck generator: ingests repo/README/blueprint → 8-slide deck (problem, solution, demo, architecture, sponsor-tech usage, business angle, team, ask) → PPTX/PDF via templating service.
+Demo video toolkit: auto-generated script from README, TTS voiceover, captions, screen-recording assembly guide; renders a compliant-length cut.
+Deadline watchdog escalates unfinished checklist items at 48h/12h/1h through FEAT-03 channels.
+Payload:
+{
+  "hackathon_id": "hck_123", "team_id": "tm_44",
+  "readiness_score": 72,
+  "checklist": [
+    {"item": "Demo video ≤ 3 min", "status": "fail", "detail": "current: 3:41", "severity": "blocking"},
+    {"item": "Public repo with LICENSE", "status": "pass"},
+    {"item": "Sponsor API usage documented", "status": "warn", "detail": "no mention of Coinbase CDP"}
+  ]
+}
+FEAT-08: Time Intelligence — Timezone Normalization & Calendar Auto-Sync
+Problem Solved: Deadlines published in PST/JST/"11:59 PM somewhere on Earth" + DST transitions = missed submissions. Calendar conflicts across overlapping events are invisible.
+Value Prop: Every timestamp is correct for your clock, and your calendar maintains itself.
+System Logic & Workflow:
+Storage invariant: all timestamps stored as UTC + source_timezone (IANA) + parse_confidence. Ambiguous sources (e.g., "AoE") resolved to fixed offsets with organizer-locale inference fallback.
+DST-safe countdowns computed from UTC instants only; client renders in detected user tz.
+Calendar sync: OAuth2 Google/Microsoft Graph; CalDAV/iCal feed per user (webcal://omnihack.io/ical/{token}.ics) for Apple/others. Events created for kickoff, checkpoints, submission deadline with alarms; auto-updated when FEAT-13 detects deadline changes (event PATCH, not duplicate).
+Conflict detector: overlapping bookmarked events flagged; "load view" shows concurrent commitment hours per week.
+Payload: {"starts_at_utc": "...", "tz_source": "Asia/Tokyo", "tz_confidence": 0.97, "user_local": "2026-08-02T09:00:00+05:30", "calendar_event_ids": {"google": "evt_..."}, "conflicts": ["hck_987"]}
+FEAT-09: Builder Passport — Verifiable Proof-of-Work Identity
+Problem Solved: Hackathon achievements are scattered across platforms and unverifiable; resumes are static claims.
+Value Prop: A cryptographically verifiable, portable record of every submission, win, and skill — a builder's on-chain-optional CV.
+System Logic & Workflow:
+Aggregation: account linking (OAuth to Devpost/GitHub where possible), plus claim flow: user submits project URL, system verifies via content match + platform data + organizer attestation (FEAT-11 partners attest directly).
+Credential issuance: W3C Verifiable Credentials (JSON-LD, Ed25519 signed) per achievement: participated, finalist, winner(track), prize_paid (chained to FEAT-10).
+Outputs: public profile (omnihack.io/p/{handle}), one-click PDF resume, LinkedIn-ready blocks, embeddable widgets, optional on-chain anchoring (hash of VC on a low-cost L2).
+Feeds FEAT-04 skill graph and FEAT-05 win-rate features.
+Payload: VC with credentialSubject: {handle, hackathon_id, result, prize_usd, project_url, evidence_hashes[]}, proof: {type: Ed25519Signature2020, ...}.
+FEAT-10: Prize Payout & Web3 Escrow Tracker
+Problem Solved: Winners wait 30–180 days for prizes with zero visibility; crypto bounties are fragmented across chains; "prize ghosting" is a real scam pattern.
+Value Prop: Every prize you win is tracked to settlement — on-chain where possible, SLA-tracked where fiat.
+System Logic & Workflow:
+Wallet connect: Sign-In with Ethereum (EIP-4361) / Solana equivalent; multiple wallets per user. Non-custodial: OmniHack never holds funds — it observes.
+On-chain watchers: indexers monitor known prize-escrow contracts (DoraHacks, custom sponsor contracts) and transfers to winner wallets; matches payouts to prize_records.
+Fiat track: organizer-reported payout status (via FEAT-11 portal) + winner confirmation + community signals; expected-vs-actual SLA clock per organizer (feeds FEAT-12 trust score).
+Dashboard: payout pipeline per win, USD value at settlement date (FX/price feed), tax-export CSV.
+Payload: {"prize_id": "prz_9", "hackathon_id": "hck_123", "amount": 5000, "currency": "USDC", "chain": "base", "tx_hash": "0x…", "status": "settled|pending|overdue", "sla_days_expected": 30, "days_elapsed": 41}
+FEAT-11: Organizer & Sponsor Command Suite (B2B)
+Problem Solved: Organizers manually re-post listings to a dozen platforms; sponsors cannot measure hackathon ROI (dev engagement → API signups → hires).
+Value Prop: Write once, syndicate everywhere — with full-funnel ROI analytics. Strategic bonus: every partnered organizer becomes a structured direct feed, reducing scraping cost and increasing data quality (flywheel).
+System Logic & Workflow:
+Listing Composer: structured form → one canonical record → syndication adapters push to connected platform APIs + OmniHack feed instantly (bypasses dedup as authoritative source).
+Unified analytics: impressions, clicks, applications, demographics (aggregated, privacy-safe), conversion by channel.
+Sponsor ROI dashboard: devs who used sponsor API (via challenge tags + repo detection), hires made (opt-in signals), cost per engaged dev vs. other channels; prize-efficiency analysis vs. FEAT-05 density benchmarks.
+Attestation tools: confirm winners, attest payout status (feeds FEAT-09/10).
+API: POST /v1/organizer/listings, GET /v1/sponsor/campaigns/{id}/roi → {"impressions": 81230, "applies": 940, "api_adoptions": 212, "cost_per_engaged_dev_usd": 38.4}
+FEAT-12: Integrity Shield — Scam & Fraud Detection
+Problem Solved: Fake "hackathons" harvest personal data or never pay; serial ghosting organizers rebrand; submission plagiarism poisons judging.
+Value Prop: A visible Trust Score on every listing protects users — and becomes the platform's moat as the trusted registry.
+System Logic & Workflow:
+Organizer reputation graph: entity resolution across organizer names/domains/wallets; historical payout behavior (FEAT-10), event fulfillment history, domain age, registrant transparency.
+Scam classifier: heuristic + LLM features (unverifiable sponsor claims, prize-to-organizer-history mismatch, pay-to-enter with prize promises, scraped/duplicated site content) → risk probability.
+Community reports: structured report flow (WhatsApp command REPORT), weighted by reporter reputation.
+Enforcement tiers: badge levels verified / neutral / caution / blocked; caution+ listings carry warning banners and are excluded from push alerts.
+Submission integrity (B2B, via FEAT-11): cross-event duplicate submission detection for organizers.
+Payload: {"hackathon_id": "hck_555", "trust_score": 0.34, "tier": "caution", "signals": [{"type": "payout_history", "detail": "2 overdue prizes, 190+ days"}, {"type": "domain_age_days", "value": 21}]}
+FEAT-13: Live Event Pulse — Change Detection & Diff Alerts
+Problem Solved: Organizers silently extend deadlines, add prize tracks, or change rules mid-event; hackers who bookmarked at announcement never see it.
+Value Prop: Every material change to any tracked hackathon, detected and explained in near real time. Also the freshness engine for the whole platform.
+System Logic & Workflow:
+Snapshot diffing: tracked pages re-fetched on adaptive cadence (accelerates as deadline nears); content-hash + DOM-tree diff filters cosmetic changes.
+Semantic classification: changed text spans → LLM classifier into {deadline, prize, rules, judges, schedule, cosmetic} with old→new value extraction.
+Material changes update the canonical record (versioned hackathon_revisions table), trigger calendar PATCH (FEAT-08), readiness re-check (FEAT-07), and severity-ranked alerts to tracking users: "⏰ Deadline extended: Aug 3 → Aug 7 (UTC). Your countdowns updated."
+Cron jobs (Twitter announcements of the organizer, Discord announcement channels) are also diff-sources.
+Payload: {"hackathon_id": "hck_123", "revision": 7, "changes": [{"field": "submission_deadline", "old": "2026-08-03T23:59Z", "new": "2026-08-07T23:59Z", "severity": "high"}], "detected_at": "..."}
+FEAT-14: Open API & Community Syndication Network
+Problem Solved: University clubs, dev Discords, newsletters, and regional communities manually re-share hackathons — stale, lossy, and unpaid.
+Value Prop: The platform's data as infrastructure: public API, embeddable widgets, and community bots — growth loop + developer-tier revenue.
+System Logic & Workflow:
+Public REST API: read-only hackathon feed with API keys, tiered rate limits (free 100 req/day → paid), field filtering, webhook subscriptions for new drops matching filter DSL.
+Embeddable widgets: <script> feed widget + deadline countdown badge for blogs/university sites (SEO backlinks).
+Community bots: official Discord/Telegram/Slack bots running the same command grammar as WhatsApp (Section 4.3) — one parser, four surfaces.
+Attribution & partner analytics per API key; top community partners get revenue share on premium tiers.
+API: GET /v1/public/hackathons?filter=... (key-scoped), POST /v1/public/webhooks {filter_dsl, callback_url, secret}; widget config JSON {theme, tags, region, limit}.
+SECTION 3: DATA AGGREGATION & SCRAPING ENGINE ARCHITECTURE
+3.0 Legal & Compliance Guardrails (non-negotiable)
+Honor robots.txt and site ToS; official APIs and partnership feeds take precedence over scraping wherever they exist (Section 1, tenet 1).
+GDPR/CCPA: only public data collected; user-generated data behind auth with deletion support.
+WhatsApp: strict opt-in before any outbound message; template messages pre-approved by Meta; STOP honored immediately (Meta policy + law).
+CAPTCHA-solving third parties are a legal-review-gated last resort, never default behavior.
+3.1 Rate Limits, Proxies, and Anti-Bot Resilience
+Mechanism	Strategy
+Politeness first	Per-domain token bucket in Redis; adaptive backoff honoring Retry-After and crawl-delay; jittered scheduling; target: stay under any threshold that triggers defenses — the cheapest CAPTCHA is the one never triggered
+Escalation ladder	Static HTTP → browser render → geo-proxy browser → human review queue. Each step 10x cost, so escalation is gated by source value score
+Proxy mesh	Residential proxy pool with geo-targeting (region-locked listings), sticky sessions per source account, rotation triggered only on soft-block signals (HTTP 403/429 clusters, anomalous DOM), health-scored egress IPs
+Browser farm hardening	Playwright contexts with consistent, realistic fingerprints (UA, viewport, timezone, locale matched to proxy geo), human-like timing distributions, resource blocking (fonts/media) for cost
+CAPTCHA policy	Classify type on detection → first response is reduce cadence + rotate egress + retry later (most challenges evaporate); persistent challenges route source to manual partnership outreach (FEAT-11) — turning a scraping problem into a business-development opportunity
+Failure observability	Per-source success-rate, challenge-rate, and parser-drift dashboards; PagerDuty alerts when a tier-1 source degrades
+3.2 Deduplication Algorithm (exact logic)
+Stage 1 — Candidate blocking (cheap, high recall):
+Normalize name: lowercase, strip punctuation/emojis, remove edition tokens (2026, v3, SZN2) → norm_name.
+Compute trigram similarity on norm_name (pg_trgm) against hackathons with date overlap ±5 days → candidate set A.
+Compute description embedding → ANN top-20 via pgvector HNSW (cosine distance) → candidate set B.
+Candidates = A ∪ B ∪ exact canonical-URL matches (apply URL seen before).
+Stage 2 — Pairwise scoring (weighted ensemble):
+merge_score = 0.30 * name_sim          (Jaro-Winkler on norm_name)
+            + 0.20 * desc_cosine        (embedding cosine of cleaned descriptions)
+            + 0.15 * date_overlap       (IoU of [start,end] intervals)
+            + 0.15 * organizer_sim      (entity-resolved organizer match)
+            + 0.10 * prize_sim          (1 - |Δprize_usd| / max(prize), 0 if either null)
+            + 0.10 * cross_ref          (listing A links to platform B's URL or same apply_url)
+Stage 3 — Decision & merge:
+score ≥ 0.90 → auto-merge (union-find clustering over accepted pairs).
+0.70 ≤ score < 0.90 → LLM arbitration: compact diff of both records → merge/split verdict + rationale (logged for model eval).
+< 0.70 → distinct entities.
+Field-level merge: each field taken from the listing with highest source_reliability × field_confidence; all platform URLs preserved in hackathon_listings[]; merged record re-embedded.
+Split guard: revision table keeps lineage; wrong merges reversible via split_cluster(cluster_id) admin op. Precision target ≥ 98% (favor false-splits over false-merges; duplicates are survivable, merged-away events are not).
+3.3 NLP Metadata Extraction Pipeline
+Boilerplate removal: trafilatura/readability → clean main text; structural anchors (tables, definition lists) preserved separately.
+Pass 1 — deterministic extractors (high precision, free):
+Dates: dateparser + custom patterns; timezone via explicit tz mentions → organizer-locale inference → default event-mode priors.
+Money: currency-symbol/code regex → FX feed (daily ECB rates) → prize_pool_usd; multi-prize breakdown parsing ("1st: $5k, 2nd: $3k").
+Tags: match against canonical skill taxonomy (embedding-mapped synonyms, e.g. solana→web3/solana).
+Pass 2 — LLM structured extraction: constrained JSON-schema output for the full extracted object (Section 2, FEAT-01 payload), including rules→checklist compilation for FEAT-07. Schema validation failure → self-repair loop (max 2) → small-model fallback → human review queue.
+Per-field confidence: every field carries confidence; fields < 0.75 flagged; aggregates feed parser-health metrics and FEAT-12 signals.
+Multilingual: detect language → translate to English for extraction/embeddings (bge-m3 multilingual embeddings reduce translation dependency), keep original text stored.
+Re-processing: parser versions are recorded; improved parsers re-run against S3 raw snapshots without re-fetching (tenet 2).
+SECTION 4: WHATSAPP INTEGRATION SPECIFICATION
+4.1 Webhook Workflow
+Verification (one-time, Meta console):
+GET /webhooks/whatsapp → validate hub.verify_token → echo hub.challenge.Inbound (user → OmniHack):
+Meta Cloud API ──POST /webhooks/whatsapp──▶ Gateway svc
+  1. Verify X-Hub-Signature-256 (app secret HMAC)
+  2. Idempotency check on message.id (Redis SETNX, 24h TTL) → 200 OK fast
+  3. Normalize: text | interactive(button/list reply) | media
+  4. Resolve user by wa_phone_number → session state (Redis)
+  5. Command Router:
+       a. Grammar parser (lark) — deterministic, <5ms
+       b. LLM intent fallback (free text) → structured command
+  6. Execute against internal APIs (same services as web app)
+  7. Compose response:
+       - Within 24h customer-service window → free-form session message
+       - Outside window → approved template message only
+  8. Delivery status webhooks (sent/delivered/read/failed) → notification_log
+Outbound (OmniHack → user): Alert orchestrator consumes Kafka canonical events → matches alert_rules (user filters, quiet hours, locale) → per-user batching (max 1 push per 15 min, digest overflow) → template composer → Cloud API → status tracking. Deadline countdowns are durable Temporal timers per (user, hackathon) firing at T-48h/T-12h/T-1h, self-cancelling on pipeline state changes (e.g., already submitted) or FEAT-13 deadline shifts.
+4.2 "Hackathon Drop Alert" — Template Message JSON
+{
+  "messaging_product": "whatsapp",
+  "to": "919812345678",
+  "type": "template",
+  "template": {
+    "name": "hackathon_drop_alert_v2",
+    "language": { "code": "en" },
+    "components": [
+      {
+        "type": "header",
+        "parameters": [
+          { "type": "image", "image": { "link": "https://cdn.omnihack.io/cards/hck_123.png" } }
+        ]
+      },
+      {
+        "type": "body",
+        "parameters": [
+          { "type": "text", "text": "Agentic AI Global Hackathon" },
+          { "type": "text", "text": "$250,000" },
+          { "type": "text", "text": "Aug 3, 2026 · 9 days left" },
+          { "type": "text", "text": "AI Agents, LLM, Web3" },
+          { "type": "text", "text": "87 (High) — matches your Rust + agent skills" }
+        ]
+      },
+      {
+        "type": "button", "sub_type": "quick_reply", "index": "0",
+        "parameters": [{ "type": "payload", "payload": "TRACK:hck_123" }]
+      },
+      {
+        "type": "button", "sub_type": "quick_reply", "index": "1",
+        "parameters": [{ "type": "payload", "payload": "TEAMUP:hck_123" }]
+      },
+      {
+        "type": "button", "sub_type": "url", "index": "2",
+        "parameters": [{ "type": "text", "text": "hck_123" }]
+      }
+    ]
+  }
+}
+Button labels (set at template approval): 🔔 Track · 🤝 Find Team · View & Apply (URL https://omnihack.io/h/{{1}}). List Messages (up to 10 rows) are used for SEARCH results; each row maps to a VIEW:hck_* payload.
+4.3 Command System Schema
+Command	Grammar	Example	Action
+SEARCH	SEARCH <tags…> [$<min>k+] [online] [before <date>]	SEARCH Rust $10k+ online	Filter DSL → top 5 → List Message
+TRACK / UNTRACK	(UN)TRACK <id>	TRACK hck_123	Subscribe to Pulse + countdowns
+DEADLINES	DEADLINES [next <n>d]	DEADLINES next 7d	Tracked events sorted by T-remaining
+TEAM	TEAM <id> need <skills…>	TEAM hck_123 need rust designer	Triggers FEAT-04 matching
+PIPELINE	PIPELINE [<id> <state>]	PIPELINE	Kanban summary / state move
+PASSPORT	PASSPORT	—	FEAT-09 profile link + latest credentials
+IDEA	IDEA <id>	IDEA hck_123	FEAT-06 top idea card (premium)
+ALERTS	ALERTS (on|off|digest|quiet <hh>-<hh>)	ALERTS quiet 23-07	Notification preferences
+REPORT	REPORT <id> <reason>	—	FEAT-12 community signal
+STOP / START	literal	—	Hard opt-out/in (Meta compliance)
+Free text outside grammar → LLM intent classifier → mapped to the same command structures (e.g., "any AI hackathons paying over 5k this month?" → SEARCH ai $5k+ before 2026-08-24). Every response ends with contextual quick replies to keep users in the interactive-message flow (higher engagement, zero typing).
+SECTION 5: DATABASE SCHEMA DESIGN (PostgreSQL 16 + pgvector)
+-- ── IDENTITY ──────────────────────────────────────────────
+users (
+  id UUID PK, phone_e164 TEXT UNIQUE, email CITEXT UNIQUE,
+  display_name TEXT, handle TEXT UNIQUE, country CHAR(2),
+  timezone TEXT DEFAULT 'UTC', locale TEXT DEFAULT 'en',
+  whatsapp_opt_in BOOL DEFAULT false, notif_prefs JSONB,
+  created_at TIMESTAMPTZ, deleted_at TIMESTAMPTZ
+);
+
+hacker_profiles (
+  user_id UUID PK FK→users, github_url TEXT, bio TEXT,
+  reliability_score NUMERIC(3,2),          -- feeds FEAT-04/05
+  skill_vector vector(1024),               -- HNSW index
+  passport_public BOOL DEFAULT false
+);
+
+skills (id SERIAL PK, name TEXT UNIQUE, parent_id INT FK→skills);  -- taxonomy tree
+user_skills (user_id FK, skill_id FK, level SMALLINT, source TEXT,
+             PRIMARY KEY (user_id, skill_id));
+
+-- ── SOURCES ───────────────────────────────────────────────
+platforms (
+  id TEXT PK,                              -- 'devpost', 'unstop', ...
+  kind TEXT,                               -- api | rss | html | social
+  base_url TEXT, reliability_score NUMERIC(3,2),
+  fetch_cadence_sec INT, parser_version TEXT,
+  robots_policy JSONB, last_success_at TIMESTAMPTZ
+);
+
+-- ── CANONICAL HACKATHONS ──────────────────────────────────
+hackathons (
+  id UUID PK, slug TEXT UNIQUE,
+  title TEXT, norm_name TEXT,              -- trigram GIN index
+  description TEXT, lang TEXT,
+  starts_at TIMESTAMPTZ, ends_at TIMESTAMPTZ,
+  submission_deadline TIMESTAMPTZ,         -- BRIN/btree index (countdown scans)
+  tz_source TEXT, tz_confidence NUMERIC(3,2),
+  mode TEXT,                               -- online | hybrid | in_person
+  regions_allowed JSONB,                   -- GIN index
+  team_size_min SMALLINT, team_size_max SMALLINT,
+  prize_pool_usd NUMERIC(14,2), prizes_detail JSONB,
+  tags TEXT[],                             -- GIN index
+  sponsors TEXT[], organizer_id UUID FK→organizers,
+  difficulty SMALLINT,
+  trust_score NUMERIC(3,2), trust_tier TEXT,   -- FEAT-12
+  status TEXT,                             -- upcoming | live | judging | closed
+  embedding vector(1024),                  -- HNSW (vector_cosine_ops)
+  revision INT, merged_into UUID NULL,     -- dedup lineage
+  created_at, updated_at
+);
+
+hackathon_listings (                       -- 1 canonical : N platform copies
+  id UUID PK, hackathon_id UUID FK→hackathons,
+  platform_id TEXT FK→platforms, source_url TEXT UNIQUE,
+  apply_url TEXT, raw_s3_key TEXT, content_hash TEXT,
+  field_confidence JSONB, last_seen_at TIMESTAMPTZ,
+  UNIQUE (platform_id, source_url)
+);
+
+hackathon_revisions (                      -- FEAT-13 audit trail
+  id BIGSERIAL PK, hackathon_id FK, revision INT,
+  changes JSONB, detected_at TIMESTAMPTZ
+);
+
+organizers (
+  id UUID PK, name TEXT, domain TEXT,
+  payout_sla_avg_days INT, overdue_prizes INT,   -- FEAT-10/12
+  reputation_score NUMERIC(3,2), partner_tier TEXT
+);
+
+-- ── TEAMS & MATCHING (FEAT-04) ────────────────────────────
+teams (id UUID PK, hackathon_id FK, name TEXT, need_vector vector(1024),
+       status TEXT, max_size SMALLINT);
+team_memberships (team_id FK, user_id FK, role TEXT, joined_at,
+                  PRIMARY KEY (team_id, user_id));
+team_matches (id UUID PK, team_id FK, user_id FK, score NUMERIC(4,3),
+              score_breakdown JSONB, state TEXT,      -- pending|accepted|declined
+              created_at);
+
+-- ── ALERTS & NOTIFICATIONS ────────────────────────────────
+alert_rules (id UUID PK, user_id FK, filter_dsl JSONB, channel TEXT,
+             active BOOL, digest BOOL, quiet_hours TSTZRANGE);
+tracked_hackathons (user_id FK, hackathon_id FK, pipeline_state TEXT,
+                    countdown_timers JSONB, PRIMARY KEY (user_id, hackathon_id));
+notifications (                            -- idempotent outbox
+  id UUID PK, user_id FK, channel TEXT, template TEXT,
+  payload JSONB, idempotency_key TEXT UNIQUE,
+  status TEXT, wa_message_id TEXT, sent_at, delivered_at
+);
+
+-- ── PASSPORT / SUBMISSIONS / PAYOUTS (FEAT-09/10) ─────────
+submissions (id UUID PK, hackathon_id FK, team_id FK NULL, user_id FK,
+             project_url TEXT, repo_url TEXT, result TEXT,   -- participated|finalist|winner
+             prize_usd NUMERIC(12,2), evidence JSONB,
+             credential_jwt TEXT);          -- signed VC
+wallets (id UUID PK, user_id FK, chain TEXT, address TEXT, verified_at,
+         PRIMARY KEY (chain, address));
+payouts (id UUID PK, submission_id FK, amount NUMERIC, currency TEXT,
+         chain TEXT NULL, tx_hash TEXT NULL,
+         status TEXT,                        -- expected|pending|settled|overdue
+         due_at TIMESTAMPTZ, settled_at TIMESTAMPTZ);
+
+-- ── B2B (FEAT-11/14) ──────────────────────────────────────
+api_keys (key_hash TEXT PK, owner_id UUID, tier TEXT, rate_limit INT,
+          scopes TEXT[], created_at);
+Index summary: HNSW on both vector columns; GIN on tags, regions_allowed, norm_name (pg_trgm); btree on submission_deadline, status, trust_tier; partial index WHERE status IN ('upcoming','live') for hot feed queries. Partition hackathon_revisions and notifications by month. OpenSearch mirrors a denormalized hackathons document (no vectors) for faceted search.
+SECTION 6: MVP IMPLEMENTATION ROADMAP
+Phase 1 — Ingestion Engine & Data Plane (Weeks 1–4)
+Wk	Deliverables	Exit Criteria
+1	Infra bootstrap (K8s, Terraform, CI/CD); Postgres+pgvector, Redis, Kafka, S3; source registry schema	Environments reproducible from scratch
+2	Tier-1 connectors: Devpost, Devfolio, MLH, Unstop, HackerEarth (API/RSS-first); Temporal scheduler; raw→S3	5 sources ingesting on schedule, snapshots persisted
+3	NLP pipeline v1 (deterministic + LLM extraction, USD/tz normalization); canonical schema live	≥90% field extraction precision on 200-sample labeled set
+4	Dedup engine v1 (blocking + scoring, LLM arbitration); admin merge/split UI	Dedup precision ≥95% on labeled cross-platform pairs; feed of canonical events flowing to Kafka
+Phase 2 — Core Dashboard & WhatsApp Bot (Weeks 5–8)
+Wk	Deliverables	Exit Criteria
+5	FastAPI + GraphQL gateway; auth (phone OTP + OIDC); OpenSearch indexing	Sub-200ms p95 filtered queries
+6	Next.js web app: universal feed, deep filters, hackathon detail, bookmarks, pipeline kanban	FEAT-02 web complete
+7	WhatsApp Cloud API: webhook gateway, opt-in flow, template approvals, SEARCH/TRACK/DEADLINES commands, drop alerts	E2E: new hackathon → matched WhatsApp alert <5 min
+8	Countdown timers (48/12/1h); push notifications; React Native app shell with feed + pipeline; private beta (500 users)	Beta cohort retained ≥40% W1
+Phase 3 — AI Layer & Advanced Features 4–14 (Weeks 9–12)
+Wk	Deliverables	Exit Criteria
+9	FEAT-08 (calendar sync, DST-safe engine) + FEAT-13 (Pulse diffing)	Deadline change → calendar PATCH + alert <15 min
+10	FEAT-04 (matchmaker) + FEAT-05 (Edge Score v1 trained on historical corpus)	Match acceptance ≥25%; calibrated P(win) Brier ≤0.18
+11	FEAT-06 (idea/blueprint generator) + FEAT-07 (readiness copilot + deck gen) + FEAT-09 (Passport v1, VC issuance)	Beta teams using copilot show ≥20% fewer checklist failures
+12	FEAT-10 (payout tracker + wallet connect) + FEAT-12 (trust scores live on all listings) + FEAT-11 (organizer portal alpha) + FEAT-14 (public API + Discord bot)	5 organizer partners onboarded (direct feeds); public launch
+Key risks & mitigations: (1) Source blocking → API-first + FEAT-11 partnership flywheel; (2) LLM extraction cost → deterministic-first cascade, cache by content-hash; (3) Dedup false-merges → conservative thresholds + reversible lineage; (4) WhatsApp quality rating → strict opt-in, quiet hours, digest batching; (5) Cold-start data for FEAT-05 → backfill 2 years of historical events during Phase 1–2.
+This blueprint is implementation-ready: schemas, payloads, thresholds, and cadences are all concrete enough to hand directly to engineering. If you'd like, I can next scaffold the monorepo (FastAPI services + Next.js + Temporal workers) matching this spec, or drill any single feature down to sequence diagrams and endpoint contracts.
+
+
+
+
